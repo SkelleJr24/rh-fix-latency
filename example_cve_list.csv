@@ -1,0 +1,7 @@
+host,finding,severity
+web01,cve-2026-21710,High
+web02,"CVE-2026-21710, CVE-2023-43010",High
+db01,CVE-2014-0160 ; CVE-2026-21441,Critical
+x,CVE-2026-99999999,?
+y,CVE-2025-61729,Medium
+z,not-a-cve CVE-26-1,
