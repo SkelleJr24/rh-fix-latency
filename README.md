@@ -336,5 +336,37 @@ Use `--out` in scheduled jobs: there is no one at the browser to open the page.
 | `No CVE IDs found in the input` | The file or argument has no `CVE-YYYY-NNNN` patterns. | Check the file, e.g. `grep -i cve my_cves.txt`. |
 | CVE listed as *Not in Red Hat's data* | Red Hat has no VEX file for it. It usually does not affect any Red Hat product, or is not public yet. | Nothing to do. |
 | Comparison says *not enough comparable CVEs* | The database only holds a few CVEs. | Run `sync --full` once. |
+| `SSL: CERTIFICATE_VERIFY_FAILED` / `unable to get local issuer certificate` | Python cannot find trusted root certificates, or a company proxy inspects HTTPS. | See [Certificates and company networks](#certificates-and-company-networks) below. |
 | Browser does not open | No default browser (e.g. over SSH). | Open the printed `http://127.0.0.1:…/report` link within 5 minutes, or use `--out FOLDER`. |
 | *Download data* says a file is too large | That data file is too big to pack into the page. | Re-run with `--out FOLDER`. |
+
+### Certificates and company networks
+
+The tool checks Red Hat's HTTPS certificate on every download, and never turns that check off. It looks for
+trusted root certificates in this order:
+
+1. Python's own certificate store, including `SSL_CERT_FILE` / `SSL_CERT_DIR` if set
+2. a file you point to with `RH_FIX_CA_BUNDLE` (or `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`)
+3. the `certifi` package, if installed
+4. the operating system's bundle (`/etc/ssl/cert.pem` on macOS, `/etc/ssl/certs/ca-certificates.crt` on
+   Debian/Ubuntu, `/etc/pki/tls/certs/ca-bundle.crt` on RHEL/Fedora)
+
+This covers the usual cause on macOS, where Python installed from python.org ships without certificates.
+If you still get `CERTIFICATE_VERIFY_FAILED`:
+
+- **Python from python.org (macOS):** run its certificate installer once, replacing `3.12` with your version:
+  ```bash
+  open "/Applications/Python 3.12/Install Certificates.command"
+  ```
+  or install `certifi`:
+  ```bash
+  python3 -m pip install --upgrade certifi
+  ```
+- **Company network or proxy** (Zscaler, Netskope, Palo Alto, …): these replace website certificates with
+  the company's own. Ask IT for the company root certificate as a PEM file, then:
+  ```bash
+  export RH_FIX_CA_BUNDLE=/path/to/company-root-ca.pem
+  python3 rh_fix_latency.py sync --full
+  ```
+  To make it permanent, add the `export` line to `~/.zshrc`.
+- **Clock:** a wrong system date or time also breaks certificate checks.

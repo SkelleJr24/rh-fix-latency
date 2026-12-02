@@ -38,6 +38,7 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 import statistics
 import subprocess
 import sys
@@ -74,18 +75,97 @@ def iso(t: dt.datetime | None) -> str | None:
     return t.isoformat(timespec="seconds") if t else None
 
 
+# Certificate bundles commonly present on macOS / Linux, tried when Python has no CA store of its own
+# (typical for the python.org macOS installer before "Install Certificates.command" is run).
+SYSTEM_CA_FILES = (
+    "/etc/ssl/cert.pem",                                  # macOS, Alpine
+    "/etc/ssl/certs/ca-certificates.crt",                 # Debian / Ubuntu
+    "/etc/pki/tls/certs/ca-bundle.crt",                   # RHEL / Fedora
+    "/etc/ssl/ca-bundle.pem",                             # SUSE
+    "/opt/homebrew/etc/ca-certificates/cert.pem",         # Homebrew (Apple silicon)
+    "/usr/local/etc/ca-certificates/cert.pem",            # Homebrew (Intel)
+)
+CA_ENV_VARS = ("RH_FIX_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+_SSL_CTX = None
+
+
+def custom_ca_file() -> str | None:
+    """A CA bundle the user pointed us to (e.g. a corporate proxy's root certificate)."""
+    for var in CA_ENV_VARS:
+        v = os.environ.get(var)
+        if v:
+            if not os.path.isfile(v):
+                raise SystemExit(f"{var} points to {v}, but that file does not exist.")
+            return v
+    return None
+
+
+def ssl_context() -> ssl.SSLContext:
+    """Verified TLS context that also works where Python ships without trusted certificates."""
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        cafile = custom_ca_file()
+        ctx = ssl.create_default_context()          # system defaults (also honours SSL_CERT_FILE / SSL_CERT_DIR)
+        extra = []
+        if cafile:
+            extra.append(cafile)
+        try:
+            import certifi                           # optional: present if `pip install certifi` was run
+            extra.append(certifi.where())
+        except ImportError:
+            pass
+        extra += [p for p in SYSTEM_CA_FILES if os.path.isfile(p)][:1]
+        for f in extra:
+            try:
+                ctx.load_verify_locations(cafile=f)
+            except (OSError, ssl.SSLError):
+                pass
+        _SSL_CTX = ctx
+    return _SSL_CTX
+
+
+CERT_HELP = """
+Could not verify the HTTPS certificate of security.access.redhat.com
+({detail}).
+
+This happens when Python cannot find trusted root certificates on this computer,
+or when a company network/proxy inspects HTTPS traffic. Try, in this order:
+
+  1. Python from python.org on macOS: run its certificate installer once
+       open "/Applications/Python 3.X/Install Certificates.command"
+     (replace 3.X with your version, e.g. 3.12), or:
+       python3 -m pip install --upgrade certifi
+
+  2. Company network / proxy (Zscaler, Netskope, Palo Alto, ...): get the
+     company root certificate (PEM file) from IT and point the tool to it:
+       export RH_FIX_CA_BUNDLE=/path/to/company-root-ca.pem
+
+  3. Check the date and time of this computer are correct.
+"""
+
+
+def _cert_error(e) -> str | None:
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(reason):
+        return str(getattr(reason, "verify_message", "") or reason)
+    return None
+
+
 def http_get(url: str, retries: int = 4, timeout: int = 120) -> bytes:
     last = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_context()) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 raise
             last = e
         except Exception as e:  # network hiccup
+            detail = _cert_error(e)
+            if detail:                # retrying will not help: explain how to fix it
+                raise SystemExit(CERT_HELP.format(detail=detail))
             last = e
         time.sleep(2 ** attempt)
     raise RuntimeError(f"GET {url} failed: {last}")
@@ -382,7 +462,10 @@ def sync_full(con, archive: str | None, workers: int) -> None:
         name = http_get(BASE_URL + "archive_latest.txt").decode().strip()
         src = BASE_URL + name
         log(f"Streaming {src} (no copy kept on disk)")
-        curl = subprocess.Popen(["curl", "-sSfL", "-A", UA, src], stdout=subprocess.PIPE)
+        cmd = ["curl", "-sSfL", "-A", UA]
+        if custom_ca_file():
+            cmd += ["--cacert", custom_ca_file()]
+        curl = subprocess.Popen(cmd + [src], stdout=subprocess.PIPE)
         zin = curl.stdout
     else:
         name = os.path.basename(archive)
@@ -401,6 +484,8 @@ def sync_full(con, archive: str | None, workers: int) -> None:
     zstd.wait()
     if curl:
         curl.wait()
+        if curl.returncode == 60:   # curl: peer certificate cannot be authenticated
+            raise SystemExit(CERT_HELP.format(detail="curl could not verify the certificate"))
         if curl.returncode != 0:
             raise SystemExit(f"download failed (curl exit {curl.returncode})")
     if zstd.returncode != 0:
