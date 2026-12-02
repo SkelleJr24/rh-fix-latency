@@ -620,7 +620,27 @@ BUCKETS = [  # (label, lo, hi) inclusive day ranges
     ("91-365 days", 91, 365),
     ("> 1 year", 366, 10**6),
 ]
-SEV_ORDER = ["Critical", "Important", "Moderate", "Low"]
+# CVSS v3 qualitative rating scale (FIRST): None 0.0, Low 0.1-3.9, Medium 4.0-6.9, High 7.0-8.9, Critical 9.0-10.0
+CVSS_LEVELS = ("Critical", "High", "Medium", "Low")
+TOP_LEVELS = ("Critical", "High")
+CVSS_RANGE_TXT = {"Critical": "9.0–10.0", "High": "7.0–8.9", "Medium": "4.0–6.9", "Low": "0.1–3.9"}
+CVSS_BOUNDS = {"Critical": (9.0, 99.0), "High": (7.0, 9.0), "Medium": (4.0, 7.0), "Low": (0.0, 4.0)}  # lo <= x < hi (Low: x > 0)
+SEV_ORDER = list(CVSS_LEVELS)
+CVSS_SQL = ("(CASE WHEN c.cvss >= 9 THEN 'Critical' WHEN c.cvss >= 7 THEN 'High' "
+            "WHEN c.cvss >= 4 THEN 'Medium' WHEN c.cvss > 0 THEN 'Low' END)")
+
+
+def cvss_level(score) -> str | None:
+    if score is None:
+        return None
+    score = float(score)
+    if score >= 9.0:
+        return "Critical"
+    if score >= 7.0:
+        return "High"
+    if score >= 4.0:
+        return "Medium"
+    return "Low" if score > 0 else None
 
 
 def pct(values, p):
@@ -677,18 +697,20 @@ def build_report(con, since: str | None, until: str | None, families: list[str])
     files["cve_summary.csv"] = export_csv(con,
                f"SELECT c.* FROM cves c WHERE {w} ORDER BY c.published", params)
     files["fixes_by_advisory_stream.csv"] = export_csv(con,
-               f"""SELECT f.cve, c.severity, c.published, f.advisory, f.fix_date, f.days, f.hours,
+               f"""SELECT f.cve, c.cvss, {CVSS_SQL} AS cvss_level, c.severity AS red_hat_rating,
+                          c.published, f.advisory, f.fix_date, f.days, f.hours,
                           f.family, f.stream, f.components, f.url
                    FROM fixes f JOIN cves c USING(cve) WHERE {w}{fam_clause}
                    ORDER BY f.cve, f.fix_date""", params + fam_params)
     files["first_fix_per_stream.csv"] = export_csv(con,
-               f"""SELECT f.cve, c.severity, c.published, f.family, f.stream,
+               f"""SELECT f.cve, c.cvss, {CVSS_SQL} AS cvss_level, c.severity AS red_hat_rating,
+                          c.published, f.family, f.stream,
                           MIN(f.fix_date) AS first_fix_date, MIN(f.days) AS days,
                           COUNT(DISTINCT f.advisory) AS advisories
                    FROM fixes f JOIN cves c USING(cve) WHERE {w}{fam_clause} AND f.days IS NOT NULL
                    GROUP BY f.cve, f.stream ORDER BY f.cve""", params + fam_params)
     files["open_items.csv"] = export_csv(con,
-               f"""SELECT o.cve, c.severity, c.published,
+               f"""SELECT o.cve, c.cvss, {CVSS_SQL} AS cvss_level, c.severity AS red_hat_rating, c.published,
                           CAST(julianday('now') - julianday(c.published) AS INTEGER) AS age_days,
                           o.family, o.stream, o.component, o.category, o.details
                    FROM open_items o JOIN cves c USING(cve) WHERE {w}
@@ -698,19 +720,19 @@ def build_report(con, since: str | None, until: str | None, families: list[str])
     # "First fix": earliest fix for the CVE in ANY product (vendor response time).
     if families:
         ff = con.execute(
-            f"""SELECT c.cve, c.severity, substr(c.published,1,4), MIN(f.days)
+            f"""SELECT c.cve, {CVSS_SQL}, substr(c.published,1,4), MIN(f.days)
                 FROM cves c JOIN fixes f USING(cve)
                 WHERE {w}{fam_clause} AND f.days IS NOT NULL GROUP BY c.cve""",
             params + fam_params).fetchall()
     else:
         ff = con.execute(
-            f"""SELECT c.cve, c.severity, substr(c.published,1,4), c.first_fix_days
+            f"""SELECT c.cve, {CVSS_SQL}, substr(c.published,1,4), c.first_fix_days
                 FROM cves c WHERE {w} AND c.first_fix_days IS NOT NULL""", params).fetchall()
     first_days = [r[3] for r in ff]
 
     # "Per stream": earliest fix per (CVE, product stream) - what a customer on that product waits.
     ps = con.execute(
-        f"""SELECT f.family, f.stream, c.severity, MIN(f.days)
+        f"""SELECT f.family, f.stream, {CVSS_SQL}, MIN(f.days)
             FROM fixes f JOIN cves c USING(cve)
             WHERE {w}{fam_clause} AND f.days IS NOT NULL GROUP BY f.cve, f.stream""",
         params + fam_params).fetchall()
@@ -730,17 +752,17 @@ def build_report(con, since: str | None, until: str | None, families: list[str])
     total = sum(states.values())
 
     slowest = con.execute(
-        f"""SELECT c.cve, c.severity, c.published, c.first_fix_date, c.first_fix_days,
+        f"""SELECT c.cve, {CVSS_SQL}, c.published, c.first_fix_date, c.first_fix_days,
                    c.first_fix_advisory, c.title
-            FROM cves c WHERE {w} AND c.severity IN ('Critical','Important')
+            FROM cves c WHERE {w} AND c.cvss >= 7
               AND c.first_fix_days IS NOT NULL
             ORDER BY c.first_fix_days DESC LIMIT 25""", params).fetchall()
     open_crit = con.execute(
-        f"""SELECT c.cve, c.severity, c.published,
+        f"""SELECT c.cve, {CVSS_SQL}, c.published,
                    CAST(julianday('now') - julianday(c.published) AS INTEGER) AS age,
                    c.n_streams_deferred, c.n_streams_fixed, c.title
             FROM cves c WHERE {w} AND c.state IN ('unfixed','partially_fixed')
-              AND c.severity IN ('Critical','Important')
+              AND c.cvss >= 7
             ORDER BY age DESC LIMIT 25""", params).fetchall()
 
     # Censoring-aware fix rate: of affected CVEs that have been public >= N days,
@@ -755,7 +777,7 @@ def build_report(con, since: str | None, until: str | None, families: list[str])
                  f"FROM cves c WHERE {w} AND c.state != 'not_affected' AND c.published <= ?")
             p = [n] + params + [cutoff]
             if sev:
-                q += " AND c.severity = ?"; p.append(sev)
+                q += f" AND {CVSS_SQL} = ?"; p.append(sev)
             tot, ok = con.execute(q, p).fetchone()
             row[sev or "all"] = (round(100 * (ok or 0) / tot, 1) if tot else None, tot)
         fix_rate.append((n, row))
@@ -914,8 +936,8 @@ and therefore under-represent slow fixes for recently published CVEs.
 {_fmt(s['fixed_30d_before_public'])} CVEs had a fix more than 30 days before their public date (late CVE assignment
 for an already-patched bug).</p></div>
 
-<h2>By severity (days to first fix in any product, fixed CVEs only)</h2>
-<div class=card><table><tr><th>Severity</th><th>CVEs</th><th>Median</th><th>p75</th><th>p90</th>
+<h2>By CVSS level (days to first fix in any product, fixed CVEs only)</h2>
+<div class=card><table><tr><th>CVSS level</th><th>CVEs</th><th>Median</th><th>p75</th><th>p90</th>
 <th>≤ public date</th><th>≤ 30 days</th></tr>{sev_rows}</table></div>
 
 <h2>Median days to first fix by publication year</h2>
@@ -928,12 +950,12 @@ for an already-patched bug).</p></div>
 <h2>CVE state</h2>
 <div class=card>{_bar_chart(sorted(st.items(), key=lambda x: -x[1]), "var(--muted)")}</div>
 
-<h2>Slowest first fixes: Critical and Important</h2>
-<div class=card><table><tr><th>CVE</th><th>Severity</th><th>Public</th><th>First fix</th><th>Days</th>
+<h2>Slowest first fixes: Critical and High CVEs</h2>
+<div class=card><table><tr><th>CVE</th><th>CVSS level</th><th>Public</th><th>First fix</th><th>Days</th>
 <th>Advisory</th><th>Title</th></tr>{slow_rows}</table></div>
 
-<h2>Oldest open Critical and Important CVEs</h2>
-<div class=card><table><tr><th>CVE</th><th>Severity</th><th>Public</th><th>Age (days)</th>
+<h2>Oldest open Critical and High CVEs</h2>
+<div class=card><table><tr><th>CVE</th><th>CVSS level</th><th>Public</th><th>Age (days)</th>
 <th>Streams pending</th><th>Streams fixed</th><th>Title</th></tr>{open_rows}</table></div>
 
 <h2>Method</h2>
@@ -955,7 +977,6 @@ with remediation <code>none_available</code>; <code>no_fix_planned</code> counts
 RHEL_VER_RE = re.compile(r"\(v\.\s*(\d+)(?:\.(\d+))?\)")
 RHEL_MAJOR_RE = re.compile(r"Enterprise Linux (\d+)$")
 EXT_TYPES = ("EUS EXTENSION", "E4S", "AUS", "TUS", "EUS")
-SERIOUS = ("Critical", "Important")
 WINDOWS = (7, 30, 90, 180)
 
 
@@ -1004,8 +1025,8 @@ def collect_rhel(con, w: str, params: list, majors: list[int]):
       cves[cve]            -> {sev, pub, title}
       st[(cve, major)]     -> first/last main-stream fix, earliest fix anywhere, deferred packages, won't-fix flag
       ext[(cve, major, l)] -> earliest days for extended-support label l (e.g. '9.6 EUS')"""
-    cves = {r[0]: {"sev": r[1], "pub": parse_ts(r[2]), "title": r[3]} for r in con.execute(
-        f"SELECT cve, severity, published, title FROM cves c WHERE {w}", params)}
+    cves = {r[0]: {"sev": r[1], "pub": parse_ts(r[2]), "title": r[3], "cvss": r[4], "lvl": cvss_level(r[4])}
+            for r in con.execute(f"SELECT cve, severity, published, title, cvss FROM cves c WHERE {w}", params)}
     st: dict[tuple, dict] = {}
     ext: dict[tuple, int] = {}
 
@@ -1049,7 +1070,7 @@ def collect_rhel(con, w: str, params: list, majors: list[int]):
 def build_rhel_report(con, majors: list[int], since: str | None, until: str | None,
                       horizon: int = 180, cve_list: list[str] | None = None,
                       not_found: list[str] | None = None) -> dict:
-    """RHEL 8/9 statistics report. Returns (result, files)."""
+    """RHEL statistics report, broken down by CVSS level. Returns (result, files)."""
     files: dict[str, str] = {}
     now = dt.datetime.now(dt.timezone.utc)
     where, params = ["c.published IS NOT NULL"], []
@@ -1066,6 +1087,8 @@ def build_rhel_report(con, majors: list[int], since: str | None, until: str | No
 
     cves, st, ext = collect_rhel(con, w, params, majors)
     status = rhel_status
+    fix_of = lambda s: s["main"] if s["main"] is not None else s["any"]
+    age = lambda cve: (now - cves[cve]["pub"]).days
 
     cohort_cut = now - dt.timedelta(days=horizon)
     result = {"generated": iso(now), "last_sync": meta_get(con, "last_sync"), "since": since,
@@ -1073,43 +1096,43 @@ def build_rhel_report(con, majors: list[int], since: str | None, until: str | No
     rows_csv = []
     for major in majors:
         items = [(cve, s) for (cve, mj), s in st.items() if mj == major and cve in cves]
-        out = {}
-        for grp, sevs in (("serious", SERIOUS), ("minor", ("Moderate", "Low"))):
-            g = [(cve, s) for cve, s in items if cves[cve]["sev"] in sevs]
-            fix_of = lambda s: s["main"] if s["main"] is not None else s["any"]
+        out = {"levels": {}, "no_score": sum(1 for cve, _ in items if not cves[cve]["lvl"])}
+        for lvl in CVSS_LEVELS:
+            g = [(cve, s) for cve, s in items if cves[cve]["lvl"] == lvl]
+            # CVEs used for "typical wait" / "% fixed within": public for at least `horizon` days
             cohort = [fix_of(s) for cve, s in g if cves[cve]["pub"] <= cohort_cut]
-            age = lambda cve: (now - cves[cve]["pub"]).days
+
             def within(n):
-                if horizon:  # fixed cohort: all CVEs at least `horizon` days old
-                    pool = cohort
-                else:        # list mode: per window, only CVEs at least n days old
-                    pool = [fix_of(s) for cve, s in g if age(cve) >= n]
+                pool = cohort if horizon else [fix_of(s) for cve, s in g if age(cve) >= n]
                 return round(100 * sum(1 for v in pool if v is not None and v <= n) / len(pool)) if pool else None
             counts = {k: 0 for k in ("fixed", "partly_fixed", "waiting", "wont_fix")}
             for _, s in g:
                 counts[status(s)] += 1
-            out[grp] = {
+            fixed_days = sorted(v for v in cohort if v is not None)
+            out["levels"][lvl] = {
                 "affected": len(g),
                 "counts": counts,
+                "open": counts["waiting"] + counts["partly_fixed"],
                 "cohort_n": len(cohort),
+                "cohort_fixed": len(fixed_days),
                 "within": {n: within(n) for n in WINDOWS},
                 "before_public": (round(100 * sum(1 for v in cohort if v is not None and v <= 0) / len(cohort))
                                   if cohort else None),
                 "median": censored_median(cohort, horizon),
+                "median_fixed_only": int(statistics.median(fixed_days)) if fixed_days else None,
             }
-        # Oldest serious CVEs still waiting
-        waiting = sorted(((cve, s) for cve, s in items if cves[cve]["sev"] in SERIOUS and s["deferred"]),
+        # Oldest Critical / High CVEs still waiting for a full fix
+        waiting = sorted(((cve, s) for cve, s in items if cves[cve]["lvl"] in TOP_LEVELS and s["deferred"]),
                          key=lambda x: cves[x[0]]["pub"])[:12]
         out["oldest_waiting"] = [
-            (cve, cves[cve]["sev"], cves[cve]["pub"].date().isoformat(), (now - cves[cve]["pub"]).days,
+            (cve, cves[cve]["lvl"], cves[cve]["cvss"], cves[cve]["pub"].date().isoformat(), age(cve),
              (", ".join(sorted(s["deferred"])[:3]) + (f" +{len(s['deferred']) - 3} more" if len(s["deferred"]) > 3 else "")),
-             "partly fixed" if (s["any"] is not None) else "no fix yet",
-             cves[cve]["title"] or "")
+             "partly fixed" if (s["any"] is not None) else "no fix yet", cves[cve]["title"] or "")
             for cve, s in waiting]
-        # Extended-support versions: extra days compared with the main stream
+        # Extended-support minor releases: extra days compared with the latest release (Critical + High)
         lag: dict[str, list] = {}
         for (cve, mj, label), d in ext.items():
-            if mj != major or cve not in cves or cves[cve]["sev"] not in SERIOUS:
+            if mj != major or cve not in cves or cves[cve]["lvl"] not in TOP_LEVELS:
                 continue
             m = st.get((cve, major), {}).get("main")
             if m is not None:
@@ -1124,24 +1147,24 @@ def build_rhel_report(con, majors: list[int], since: str | None, until: str | No
             main = s["main"] is not None
             st_ = status(s)
             rows_csv.append((
-                cve, f"RHEL {major}", c["sev"] or "", c["pub"].date().isoformat(), st_,
+                cve, f"RHEL {major}", c["cvss"] if c["cvss"] is not None else "", c["lvl"] or "no score",
+                c["sev"] or "", c["pub"].date().isoformat(), st_,
                 s["main_adv"] if main else (s["any_adv"] or ""),
                 (s["main_date"] if main else s["any_date"] or "")[:10],
                 s["main"] if main else s["any"],
                 "main" if main else ("extended support only" if s["any"] is not None else ""),
                 s["last_adv"] or "", (s["last_date"] or "")[:10],
                 s["last"] if (s["last"] is not None and st_ == "fixed") else "",
-                ";".join(sorted(s["deferred"])),
-                (now - c["pub"]).days, c["title"] or ""))
+                ";".join(sorted(s["deferred"])), age(cve), c["title"] or ""))
         if cve_list is not None:
             for cve in cves:
                 if (cve, major) not in st:
                     c = cves[cve]
-                    rows_csv.append((cve, f"RHEL {major}", c["sev"] or "", c["pub"].date().isoformat(),
-                                     "not_affected", "", "", "", "", "", "", "", "", (now - c["pub"]).days,
-                                     c["title"] or ""))
+                    rows_csv.append((cve, f"RHEL {major}", c["cvss"] if c["cvss"] is not None else "",
+                                     c["lvl"] or "no score", c["sev"] or "", c["pub"].date().isoformat(),
+                                     "not_affected", "", "", "", "", "", "", "", "", age(cve), c["title"] or ""))
 
-    header = ["cve", "rhel", "severity", "public_date", "status",
+    header = ["cve", "rhel", "cvss_score", "cvss_level", "red_hat_rating", "public_date", "status",
               "first_fix_advisory", "first_fix_date", "days_to_first_fix", "first_fix_stream",
               "last_main_advisory", "last_main_date", "days_to_fully_fixed",
               "packages_still_waiting", "days_since_public", "title"]
@@ -1151,10 +1174,9 @@ def build_rhel_report(con, majors: list[int], since: str | None, until: str | No
     result["requested"] = len(cve_list) if cve_list is not None else None
     result["not_found"] = not_found or []
     if cve_list is not None:
-        no_date = [c for c in cve_list if c not in cves and c not in (not_found or [])]
-        result["no_public_date"] = no_date
+        result["no_public_date"] = [c for c in cve_list if c not in cves and c not in (not_found or [])]
     files["rhel_cves.csv"] = csv_text(header, rows_csv + [
-        [c, "", "", "", "not_in_red_hat_data"] + [""] * (len(header) - 5) for c in result["not_found"]])
+        [c, "", "", "", "", "", "not_in_red_hat_data"] + [""] * (len(header) - 7) for c in result["not_found"]])
     files["rhel_summary.json"] = json.dumps({k: v for k, v in result.items() if k != "cve_rows"},
                                             indent=2, default=str)
     files["rhel_report.html"] = render_rhel_html(result, majors)
@@ -1173,21 +1195,154 @@ def render_rhel_html(r: dict, majors: list[int]) -> str:
     LM = r.get("list_mode")
     if LM:
         period_txt = "in your list"
+    L = lambda mj, lvl: M[mj]["levels"][lvl]
+    lvl_tag = lambda lvl: f"<span class='sev {lvl.lower()}'>{lvl}</span>"
+    rhel = lambda mj: f"<b style='color:{col[mj]}'>RHEL {mj}</b>"
 
     def wait_txt(m):
         if m is not None:
             return f"{m} days"
-        return "unknown, most are still unfixed" if not H else f"more than {H} days"
-
-    def big_wait(m):
-        if m is not None:
-            return f"{m}<span class=unit> days</span>"
-        return "–" if not H else f"&gt;{H}<span class=unit> days</span>"
+        return "unknown (most are still unfixed)" if not H else f"more than {H} days"
 
     fair_txt = ("A CVE only counts toward \"within 1 month\" once it has been public for at least a month "
                 "(and so on), so very recent CVEs do not lower the figures." if LM else
-                f"Only CVEs that became public before {cohort_end} are counted, so every CVE has had at least 6 months.")
-    sub_txt = (f"your list of {r['requested']:,} CVEs" if LM else f"security bugs (CVEs) that became public {period_txt}")
+                f"Only CVEs that became public before {cohort_end} are counted, so every CVE has had at least {H} days.")
+    sub_txt = (f"your list of {r['requested']:,} CVEs" if LM else f"CVEs that became public {period_txt}")
+
+    # ---- headline ------------------------------------------------------------
+    def headline():
+        out = []
+        for lvl in TOP_LEVELS:
+            parts = [f"{rhel(mj)} <b>{wait_txt(L(mj, lvl)['median'])}</b>" for mj in majors if L(mj, lvl)["affected"]]
+            if parts:
+                out.append(f"<b>{lvl}</b> CVEs: typical wait for a fix " + ", ".join(parts))
+        return ". ".join(out) + "." if out else "No Critical or High CVEs affect these RHEL versions."
+
+    # ---- version cards: one row per CVSS level --------------------------------
+    def card(mj):
+        rows = "".join(
+            f"<tr><td>{lvl_tag(lvl)}</td><td class=num>{_fmt(L(mj, lvl)['affected'])}</td>"
+            f"<td class=num><b>{wait_txt(L(mj, lvl)['median']) if L(mj, lvl)['affected'] else '–'}</b></td>"
+            f"<td class=num>{_fmt(L(mj, lvl)['within'][30], '%') if L(mj, lvl)['within'][30] is not None else '–'}</td>"
+            f"<td class=num>{_fmt(L(mj, lvl)['open'])}</td></tr>" for lvl in CVSS_LEVELS)
+        ns = M[mj]["no_score"]
+        note = f"<p class='small muted'>{ns:,} CVEs without a CVSS score are not included above.</p>" if ns else ""
+        return f"""<section class="ver" style="--c:{col[mj]}">
+  <h2><span class=dot></span>RHEL {mj}</h2>
+  <table><tr><th>CVSS level</th><th class=num>CVEs</th><th class=num>Typical wait for a fix</th>
+  <th class=num>Fixed within 1 month</th><th class=num>Open now</th></tr>{rows}</table>{note}
+</section>"""
+
+    def takeaways():
+        a, b = majors[0], majors[-1]
+        out = []
+        for lvl in TOP_LEVELS:
+            la, lb = L(a, lvl), L(b, lvl)
+            if not la["affected"] or not lb["affected"] or la["median"] is None or lb["median"] is None:
+                continue
+            diff = abs(la["median"] - lb["median"])
+            if diff <= 5:
+                out.append(f"<b>{lvl} CVEs:</b> RHEL {a} and RHEL {b} get fixes at about the same speed "
+                           f"(typical wait {la['median']} and {lb['median']} days; {_fmt(lb['within'][30])}% fixed "
+                           f"within a month on RHEL {b}).")
+            else:
+                fast = a if la["median"] < lb["median"] else b
+                out.append(f"<b>{lvl} CVEs:</b> RHEL {fast} gets fixes about {diff} days sooner "
+                           f"(typical wait {la['median']} vs {lb['median']} days).")
+        bp = [(lvl, L(b, lvl)["before_public"]) for lvl in TOP_LEVELS if L(b, lvl)["before_public"] is not None]
+        if bp:
+            out.append("Fix ready on or before the public date (RHEL " + str(b) + "): " +
+                       ", ".join(f"{p}% of {lvl} CVEs" for lvl, p in bp) + ".")
+        low = [(lvl, L(b, lvl)["within"][180]) for lvl in ("Medium", "Low") if L(b, lvl)["within"][180] is not None]
+        if low:
+            out.append("Fixed within 6 months (RHEL " + str(b) + "): " +
+                       ", ".join(f"{p}% of {lvl} CVEs" for lvl, p in low) +
+                       ". Red Hat usually ships these in later regular updates.")
+        opens = [f"{sum(L(mj, lvl)['open'] for lvl in TOP_LEVELS):,} on RHEL {mj}" for mj in majors]
+        out.append(f"Critical and High CVEs {'from your list' if LM else 'from this period'} still waiting for a fix "
+                   f"for at least one package: " + ", ".join(opens) + ".")
+        return "".join(f"<li>{x}</li>" for x in out)
+
+    # ---- grouped bar chart: % fixed within N days ----------------------------
+    def bars(lvl):
+        labels = {7: "1 week", 30: "1 month", 90: "3 months", 180: "6 months"}
+        rows = len(WINDOWS)
+        bh, gap, lw, pw = 16, 2, 130, 500
+        rh = len(majors) * (bh + gap) + 14
+        h = rows * rh + 30
+        svg = [f'<svg viewBox="0 0 {lw + pw + 60} {h}" class="chart" role="img" aria-label="{lvl} CVEs fixed within time">']
+        for k in range(0, 101, 25):
+            x = lw + pw * k / 100
+            svg.append(f'<line x1="{x}" x2="{x}" y1="0" y2="{rows * rh}" class="grid"/>'
+                       f'<text x="{x}" y="{rows * rh + 16}" text-anchor="middle" class="tick">{k}%</text>')
+        for i, n in enumerate(WINDOWS):
+            y0 = i * rh + 4
+            svg.append(f'<text x="{lw - 10}" y="{y0 + len(majors) * (bh + gap) / 2 + 4}" text-anchor="end" '
+                       f'class="lbl">within {labels[n]}</text>')
+            for j, mj in enumerate(majors):
+                v = L(mj, lvl)["within"][n] or 0
+                y = y0 + j * (bh + gap)
+                wd = max(2, pw * v / 100)
+                svg.append(f'<g class="bar"><rect x="{lw}" y="{y}" width="{wd:.1f}" height="{bh}" rx="3" '
+                           f'fill="{col[mj]}"/><rect x="0" y="{y}" width="{lw + pw + 60}" height="{bh + gap}" '
+                           f'fill="transparent"><title>RHEL {mj}: {v}% of {lvl} CVEs fixed within {labels[n]}</title></rect>'
+                           f'<text x="{lw + wd + 6:.1f}" y="{y + bh - 4}" class="val">{v}%</text></g>')
+        svg.append("</svg>")
+        return "".join(svg)
+
+    def table(lvl):
+        head = "".join(f"<th>RHEL {mj}</th>" for mj in majors)
+        rws = [("CVEs counted", lambda g: _fmt(g["cohort_n"])),
+               ("Fixed on or before public date", lambda g: f"{_fmt(g['before_public'])}%")]
+        rws += [(f"Fixed within {n} days", (lambda n: lambda g: f"{_fmt(g['within'][n])}%")(n)) for n in WINDOWS]
+        rws += [("Typical wait (median, unfixed counted as slowest)", lambda g: wait_txt(g["median"])),
+                ("Median of fixed CVEs only", lambda g: wait_txt(g["median_fixed_only"]) if g["median_fixed_only"] is not None else "–")]
+        body = "".join(f"<tr><td>{lbl}</td>" + "".join(f"<td>{fn(L(mj, lvl))}</td>" for mj in majors) + "</tr>"
+                       for lbl, fn in rws)
+        return f"<details><summary>Show as table</summary><table><tr><th></th>{head}</tr>{body}</table></details>"
+
+    def rate_sections():
+        legend = "".join(f'<span class=key><i style="background:{col[mj]}"></i>RHEL {mj}</span>' for mj in majors)
+        out = []
+        for lvl in CVSS_LEVELS:
+            if not any(L(mj, lvl)["affected"] for mj in majors):
+                continue
+            rng = CVSS_RANGE_TXT[lvl]
+            out.append(f"<div class=box><h2>{lvl_tag(lvl)} CVEs <span class='muted small'>CVSS {rng}</span></h2>"
+                       f"<div class=legend>{legend}</div>{bars(lvl)}{table(lvl)}</div>")
+        return "".join(out)
+
+    # ---- status today -------------------------------------------------------
+    def status_table(mj):
+        names = [("fixed", "Fixed"), ("partly_fixed", "Partly fixed"), ("waiting", "No fix yet"),
+                 ("wont_fix", "Red Hat will not fix")]
+        head = "".join(f"<th class=num>{lvl_tag(lvl)}</th>" for lvl in CVSS_LEVELS)
+        body = "".join(f"<tr><td>{lbl}</td>" + "".join(f"<td class=num>{_fmt(L(mj, lvl)['counts'][k])}</td>"
+                                                       for lvl in CVSS_LEVELS) + "</tr>" for k, lbl in names)
+        total = "".join(f"<td class=num><b>{_fmt(L(mj, lvl)['affected'])}</b></td>" for lvl in CVSS_LEVELS)
+        return (f"<div class=box><h2 style='color:{col[mj]}'>RHEL {mj}</h2><table><tr><th></th>{head}</tr>{body}"
+                f"<tr><td><b>Total CVEs affecting RHEL {mj}</b></td>{total}</tr></table></div>")
+
+    def waiting_list(mj):
+        rows = M[mj]["oldest_waiting"]
+        if not rows:
+            return "<p class=muted>None.</p>"
+        def what(t):
+            t = re.sub(r"^[^:]+:\s*(?:[^:]+:\s*)?", "", t) if t.count(":") else t
+            return html.escape(t[:90] + ("…" if len(t) > 90 else ""))
+        return ("<table><tr><th>CVE</th><th>Description</th><th>Open for</th><th>Packages still waiting</th><th>Status</th></tr>" + "".join(
+            f"<tr><td><a href='https://access.redhat.com/security/cve/{c}'>{c}</a><br><span class=muted>CVSS {sc} · {lvl}</span></td>"
+            f"<td>{what(t)}</td><td class=nw><b>{d}</b> days<br><span class=muted>since {p}</span></td>"
+            f"<td>{html.escape(pk)}</td><td>{stt}</td></tr>" for c, lvl, sc, p, d, pk, stt, t in rows) + "</table>")
+
+    def ext_table(mj):
+        rows = M[mj]["extended"]
+        if not rows:
+            return "<p class=muted>Not enough data.</p>"
+        return ("<table><tr><th>Version</th><th class=num>CVEs compared</th><th class=num>Typical extra wait</th>"
+                "<th class=num>Fixed within a week of latest RHEL</th></tr>" + "".join(
+                    f"<tr><td>RHEL {lbl}</td><td class=num>{n}</td><td class=num>{'same day' if d <= 0 else f'+{d} days'}</td>"
+                    f"<td class=num>{p}%</td></tr>" for lbl, n, d, p in rows) + "</table>")
 
     # ---- per-CVE table (list mode) -------------------------------------------
     def cve_table():
@@ -1196,7 +1351,7 @@ def render_rhel_html(r: dict, majors: list[int]) -> str:
         nice = {"fixed": "Fixed", "partly_fixed": "Partly fixed", "waiting": "No fix yet",
                 "wont_fix": "Will not fix", "not_affected": "Not affected"}
         rows = []
-        for (cve, ver, sev, pub, stt, adv, fdate, days, kind, ladv, ldate, ldays, waiting, age, title) in r["cve_rows"]:
+        for (cve, ver, score, lvl, rh, pub, stt, adv, fdate, days, kind, ladv, ldate, ldays, waiting, age_, title) in r["cve_rows"]:
             days = "" if days is None else days
             ldays = "" if ldays is None else ldays
             fix = (f"<a href='https://access.redhat.com/errata/{adv}'>{adv}</a><br><span class=muted>{fdate}"
@@ -1207,8 +1362,9 @@ def render_rhel_html(r: dict, majors: list[int]) -> str:
             full = f"{ldays}" if ldays != "" else ("–" if stt in ("not_affected", "wont_fix") else "not yet")
             wt = waiting.split(";") if waiting else []
             wtxt = html.escape(", ".join(wt[:3]) + (f" +{len(wt) - 3} more" if len(wt) > 3 else "")) or ""
+            sc = f"CVSS {score} · {lvl}" if score != "" else "no CVSS score"
             rows.append(f"<tr><td><a href='https://access.redhat.com/security/cve/{cve}'>{cve}</a><br>"
-                        f"<span class=muted>{sev}</span></td><td class=nw>{ver}</td><td class=nw>{pub}</td><td>{nice.get(stt, stt)}</td>"
+                        f"<span class=muted>{sc}</span></td><td class=nw>{ver}</td><td class=nw>{pub}</td><td>{nice.get(stt, stt)}</td>"
                         f"<td>{fix}</td><td class=num>{dtxt}</td><td class=num>{full}</td><td>{wtxt}</td></tr>")
         extra = ""
         if r["not_found"]:
@@ -1220,203 +1376,61 @@ def render_rhel_html(r: dict, majors: list[int]) -> str:
                       f"{', '.join(r['no_public_date'])}. Skipped, because there is no start date to count from.</p>")
         return f"""<h3>Per-CVE results</h3>
 <p class="explain muted"><b>Days to first fix</b> = date of the first Red Hat update for that RHEL version minus the
-public date. <b>Days to fully fixed</b> = the last update on the latest RHEL release, shown only once nothing is
-still waiting (for example when several versions of a package each needed their own update).</p>
+public date. <b>Days to fully fixed</b> = the last update on the latest RHEL release, shown only once no package is
+still waiting.</p>
 <div class=box>{extra}<table><tr><th>CVE</th><th>RHEL</th><th>Public</th><th>Status</th><th>First fix</th>
-<th>Days to first fix</th><th>Days to fully fixed</th><th>Still waiting</th></tr>{''.join(rows)}</table>
-<p class="small muted">The same rows, with titles, are in <code>rhel_cves.csv</code>.</p></div>"""
-
-    def minor_section():
-        return ("" if not any(M[mj]["minor"]["affected"] for mj in majors) else
-        f"""<h3>Fix rate over time: Moderate and Low</h3>
-<p class="explain muted">Red Hat fixes these more slowly, and many are only fixed in a later regular update or never.</p>
-<div class=box>{bars('minor', 'Less serious bugs fixed within time')}{table('minor')}</div>""")
-
-    # ---- headline sentence --------------------------------------------------
-    parts = [(f"<b style='color:{col[mj]}'>RHEL {mj}</b> users typically wait "
-              f"<b>{wait_txt(M[mj]['serious']['median'])}</b>") if M[mj]["serious"]["affected"] else
-             f"no serious bug {'in your list ' if LM else ''}affects <b style='color:{col[mj]}'>RHEL {mj}</b>"
-             for mj in majors]
-    headline = (f"When a <b>serious</b> security bug becomes public, " + " and ".join(parts) +
-                " for Red Hat to ship a fix.")
-
-    # ---- version cards ------------------------------------------------------
-    def minor_line(m):
-        if not m["affected"]:
-            return "No less serious bugs (Moderate + Low) affect this version" + (" in your list." if LM else ".")
-        return (f"Less serious bugs (Moderate + Low): typical wait <b>{wait_txt(m['median'])}</b>, "
-                f"{_fmt(m['within'][30])}% fixed within 1 month, {_fmt(m['counts']['wont_fix'])} marked \"will not fix\".")
-
-    def card(mj):
-        s, m = M[mj]["serious"], M[mj]["minor"]
-        waiting = s["counts"]["waiting"] + s["counts"]["partly_fixed"]
-        return f"""<section class="ver" style="--c:{col[mj]}">
-  <h2><span class=dot></span>RHEL {mj}</h2>
-  <div class=stat><div class=big>{big_wait(s['median'])}</div>
-    <div class=cap>typical wait for a fix<br><span class=muted>serious bugs (Critical + Important)</span></div></div>
-  <div class=stat><div class=big>{_fmt(s['within'][30])}<span class=unit>%</span></div>
-    <div class=cap>of serious bugs fixed<br>within <b>1 month</b></div></div>
-  <div class=stat><div class=big>{_fmt(waiting)}</div>
-    <div class=cap>serious bugs <b>still waiting</b><br><span class=muted>for a full fix today</span></div></div>
-  <p class=small>{minor_line(m)}</p>
-</section>"""
-
-    def takeaways():
-        a, b = majors[0], majors[-1]
-        sa, sb = M[a]["serious"], M[b]["serious"]
-        out = []
-        if not sa["affected"] or not sb["affected"]:
-            pass
-        elif sa["median"] is not None and sb["median"] is not None:
-            diff = abs(sa["median"] - sb["median"])
-            if diff <= 5:
-                out.append(f"For serious bugs, <b>RHEL {a} and RHEL {b} get fixes at about the same speed</b>: "
-                           f"about {_fmt(sb['within'][30])}% within a month and {_fmt(sb['within'][180])}% within 6 months.")
-            else:
-                fast = a if sa["median"] < sb["median"] else b
-                out.append(f"For serious bugs, <b>RHEL {fast} gets fixes faster</b>, by about {diff} days.")
-        fp = sa["before_public"] if sa["before_public"] is not None else 0
-        if not sa["affected"]:
-            pass
-        elif fp < 10:
-            out.append(f"A fix is <b>rarely ready on the day</b> a bug goes public (about {fp}% of serious bugs). "
-                       f"Plan for a gap of weeks, and use mitigations in the meantime.")
-        else:
-            out.append(f"For about <b>{fp}% of serious bugs a fix was ready on or before the day</b> the bug went public; "
-                       f"for the rest, plan for a gap and use mitigations in the meantime.")
-        ma, mb = M[a]["minor"], M[b]["minor"]
-        if mb["within"][180] is not None:
-            if mb["within"][180] < 50:
-                out.append(f"<b>Less serious bugs mostly stay unfixed</b>: only about {mb['within'][180]}% are fixed "
-                           f"within 6 months. Red Hat typically saves them for later regular updates.")
-            else:
-                out.append(f"Less serious bugs: about {mb['within'][180]}% are fixed within 6 months.")
-        wa = sa["counts"]["waiting"] + sa["counts"]["partly_fixed"]
-        wb = sb["counts"]["waiting"] + sb["counts"]["partly_fixed"]
-        out.append(f"Right now <b>{wa:,} serious bugs affecting RHEL {a}</b> and <b>{wb:,} affecting RHEL {b}</b> "
-                   f"{'from your list' if LM else 'from this period'} still need a fix for at least one package.")
-        return "".join(f"<li>{x}</li>" for x in out)
-
-    # ---- grouped bar chart: % fixed within N days ----------------------------
-    def bars(grp, title):
-        labels = {7: "1 week", 30: "1 month", 90: "3 months", 180: "6 months"}
-        rows = len(WINDOWS)
-        bh, gap, lw, pw = 18, 2, 130, 500
-        rh = len(majors) * (bh + gap) + 16
-        h = rows * rh + 30
-        svg = [f'<svg viewBox="0 0 {lw + pw + 60} {h}" class="chart" role="img" aria-label="{title}">']
-        for k in range(0, 101, 25):
-            x = lw + pw * k / 100
-            svg.append(f'<line x1="{x}" x2="{x}" y1="0" y2="{rows * rh}" class="grid"/>'
-                       f'<text x="{x}" y="{rows * rh + 16}" text-anchor="middle" class="tick">{k}%</text>')
-        for i, n in enumerate(WINDOWS):
-            y0 = i * rh + 4
-            svg.append(f'<text x="{lw - 10}" y="{y0 + len(majors) * (bh + gap) / 2 + 4}" text-anchor="end" '
-                       f'class="lbl">within {labels[n]}</text>')
-            for j, mj in enumerate(majors):
-                v = M[mj][grp]["within"][n] or 0
-                y = y0 + j * (bh + gap)
-                wd = max(2, pw * v / 100)
-                svg.append(f'<g class="bar"><rect x="{lw}" y="{y}" width="{wd:.1f}" height="{bh}" rx="4" '
-                           f'fill="{col[mj]}"/><rect x="0" y="{y}" width="{lw + pw + 60}" height="{bh + gap}" '
-                           f'fill="transparent"><title>RHEL {mj}: {v}% fixed within {labels[n]}</title></rect>'
-                           f'<text x="{lw + wd + 6:.1f}" y="{y + bh - 5}" class="val">{v}%</text></g>')
-        svg.append("</svg>")
-        legend = "".join(f'<span class=key><i style="background:{col[mj]}"></i>RHEL {mj}</span>' for mj in majors)
-        return f"<div class=legend>{legend}</div>" + "".join(svg)
-
-    def table(grp):
-        head = "".join(f"<th>RHEL {mj}</th>" for mj in majors)
-        rws = [("Bugs looked at", lambda g: _fmt(g["cohort_n"])),
-               ("Fixed on or before public day", lambda g: f"{_fmt(g['before_public'])}%")]
-        rws += [(f"Fixed within {n} days", (lambda n: lambda g: f"{_fmt(g['within'][n])}%")(n)) for n in WINDOWS]
-        rws += [("Typical wait (median)", lambda g: wait_txt(g["median"]))]
-        body = "".join(f"<tr><td>{lbl}</td>" + "".join(f"<td>{fn(M[mj][grp])}</td>" for mj in majors) + "</tr>"
-                       for lbl, fn in rws)
-        return f"<details><summary>Show as table</summary><table><tr><th></th>{head}</tr>{body}</table></details>"
-
-    # ---- status today -------------------------------------------------------
-    def status_rows(grp):
-        names = [("fixed", "Fixed"), ("partly_fixed", "Partly fixed (some packages still waiting)"),
-                 ("waiting", "No fix yet"), ("wont_fix", "Red Hat will not fix")]
-        head = "".join(f"<th>RHEL {mj}</th>" for mj in majors)
-        body = "".join(f"<tr><td>{lbl}</td>" + "".join(f"<td>{_fmt(M[mj][grp]['counts'][k])}</td>" for mj in majors)
-                       + "</tr>" for k, lbl in names)
-        total = "".join(f"<td><b>{_fmt(M[mj][grp]['affected'])}</b></td>" for mj in majors)
-        return f"<table><tr><th></th>{head}</tr>{body}<tr><td><b>Total affecting this version</b></td>{total}</tr></table>"
-
-    def waiting_list(mj):
-        rows = M[mj]["oldest_waiting"]
-        if not rows:
-            return "<p class=muted>None.</p>"
-        def what(t):
-            t = re.sub(r"^[^:]+:\s*(?:[^:]+:\s*)?", "", t) if t.count(":") else t
-            return html.escape(t[:90] + ("…" if len(t) > 90 else ""))
-        return ("<table><tr><th>Bug</th><th>What it is</th><th>Waiting</th><th>Packages still waiting</th><th>Status</th></tr>" + "".join(
-            f"<tr><td><a href='https://access.redhat.com/security/cve/{c}'>{c}</a><br><span class=muted>{sv}</span></td>"
-            f"<td>{what(t)}</td><td><b>{d}</b> days<br><span class=muted>since {p}</span></td>"
-            f"<td>{html.escape(pk)}</td><td>{stt}</td></tr>" for c, sv, p, d, pk, stt, t in rows) + "</table>")
-
-    def ext_table(mj):
-        rows = M[mj]["extended"]
-        if not rows:
-            return "<p class=muted>Not enough data.</p>"
-        return ("<table><tr><th>Version</th><th>Serious bugs compared</th><th>Typical extra wait</th>"
-                "<th>Fix within a week of main RHEL</th></tr>" + "".join(
-                    f"<tr><td>RHEL {lbl}</td><td>{n}</td><td>{'same day' if d <= 0 else f'+{d} days'}</td><td>{p}%</td></tr>"
-                    for lbl, n, d, p in rows) + "</table>")
+<th>Days to first fix</th><th>Days to fully fixed</th><th>Still waiting</th></tr>{''.join(rows)}</table></div>"""
 
     return f"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Security fix latency: RHEL {' vs '.join(map(str, majors))}</title>
 <style>{REPORT_CSS}</style></head><body><main>
 <h1>Security fix latency: RHEL {' vs RHEL '.join(map(str, majors))}</h1>
-<div class=muted>RHEL {' vs '.join(map(str, majors))} · {sub_txt} ·
-Red Hat data as of {str(r['last_sync'])[:10]}</div>
+<div class=muted>{sub_txt} · grouped by CVSS v3.1 base score · Red Hat data as of {str(r['last_sync'])[:10]}</div>
 
-<p class=lead>{headline}</p>
+<p class=lead>{headline()}</p>
 
 <div class=vers>{''.join(card(mj) for mj in majors)}</div>
+<p class="small muted">Typical wait = median number of days from the public date to the first fix on the latest RHEL
+release. {fair_txt} CVEs that have no fix yet count as the slowest. See Definitions below.</p>
 
 <div class="box takeaways"><h2>Key findings</h2><ul>{takeaways()}</ul></div>
 
-<h3>Fix rate over time: Critical and Important</h3>
-<p class="explain muted">Share of Critical and Important CVEs with a fix within each period.
-{fair_txt}</p>
-<div class=box>{bars('serious', 'Serious bugs fixed within time')}{table('serious')}</div>
-
-{minor_section()}
+<h3>Fix rate over time by CVSS level</h3>
+<p class="explain muted">Share of CVEs with a fix on the latest RHEL release within each period. {fair_txt}</p>
+{rate_sections()}
 
 <h3>Current status</h3>
-<p class="explain muted">All security bugs that became public {period_txt} and affect each version, counted by their current status.</p>
-<div class=two><div class=box><h2>Serious bugs</h2>{status_rows('serious')}</div>
-<div class=box><h2>Less serious bugs</h2>{status_rows('minor')}</div></div>
+<p class="explain muted">All CVEs that became public {period_txt} and affect each version, by current status and CVSS level.</p>
+{''.join(status_table(mj) for mj in majors)}
 
-<h3>Longest-open Critical and Important CVEs</h3>
-<p class="explain muted">Critical and Important bugs from this period that still have at least one affected package without a fix.</p>
+<h3>Longest-open Critical and High CVEs</h3>
+<p class="explain muted">Critical and High CVEs (CVSS 7.0 and above) that still have at least one affected package without a fix.</p>
 {''.join(f"<div class=box><h2 style='color:{col[mj]}'>RHEL {mj}</h2>{waiting_list(mj)}</div>" for mj in majors)}
 
 <h3>Extended-support minor releases (EUS, E4S, AUS, TUS)</h3>
-<p class="explain muted">If you stay on an older minor release with extended support (for example RHEL 9.4 E4S),
-the fix usually arrives a bit later than on the latest RHEL. This shows how much later, for serious bugs.</p>
+<p class="explain muted">How much later an older minor release with extended support (for example RHEL 9.4 E4S) gets
+the fix than the latest RHEL release, for Critical and High CVEs.</p>
 <div class=two>{''.join(f"<div class=box><h2 style='color:{col[mj]}'>RHEL {mj}</h2>{ext_table(mj)}</div>" for mj in majors)}</div>
 
 {cve_table()}
 
 <h3>Definitions</h3>
 <div class=box><dl>
-<dt>CVE</dt><dd>A publicly known security bug, with an ID like CVE-2026-1234.</dd>
-<dt>Public day</dt><dd>The day Red Hat lists the bug as public. The clock starts here.</dd>
-<dt>Fix</dt><dd>The first Red Hat security update (an RHSA advisory) that fixes the bug for that RHEL version, on the latest minor release.</dd>
-<dt>Serious</dt><dd>Red Hat rated it <b>Critical</b> or <b>Important</b>. "Less serious" means Moderate or Low.</dd>
-<dt>Typical wait</dt><dd>The median: half the bugs were fixed faster, half slower. Bugs with no fix yet count as slow.
-"More than 180 days" means fewer than half were fixed within 6 months.</dd>
-<dt>Fixed on or before public day</dt><dd>Red Hat often knows about a bug in advance and ships the fix the day it goes public.</dd>
-<dt>Partly fixed</dt><dd>Some affected packages are fixed, but at least one is still waiting.</dd>
-<dt>EUS / E4S / AUS / TUS</dt><dd>Paid options to stay on an older minor version (like 9.4) longer while still getting fixes.</dd>
+<dt>CVE</dt><dd>A publicly known vulnerability, with an ID like CVE-2026-1234.</dd>
+<dt>CVSS level</dt><dd>From the CVSS v3.1 base score Red Hat publishes for the CVE: <b>Critical</b> 9.0–10.0,
+<b>High</b> 7.0–8.9, <b>Medium</b> 4.0–6.9, <b>Low</b> 0.1–3.9. Red Hat's score can differ from the NVD score.
+Red Hat's own rating (Critical / Important / Moderate / Low) is listed separately in <code>rhel_cves.csv</code>.</dd>
+<dt>Public date</dt><dd>The date Red Hat lists the CVE as public. Day 0.</dd>
+<dt>First fix</dt><dd>The first Red Hat update (RHSA) that fixes the CVE on the latest release of that RHEL version.</dd>
+<dt>Typical wait</dt><dd>The median of the days to first fix: half of the CVEs were fixed faster, half slower.
+{('Only CVEs public for at least ' + str(H) + ' days are used. ') if H else ''}CVEs without a fix count as the slowest,
+so they are never left out. "More than {H} days" means fewer than half were fixed within {H} days.</dd>
+<dt>Fixed within N days</dt><dd>Share of those CVEs whose first fix came at most N days after the public date.</dd>
+<dt>Open now</dt><dd>CVEs with no fix yet, or with at least one affected package still waiting (partly fixed).</dd>
+<dt>EUS / E4S / AUS / TUS</dt><dd>Subscriptions to stay on an older minor release (like 9.4) longer while still receiving fixes.</dd>
 </dl>
-<p class="small muted">Source: Red Hat's public CSAF VEX security data. Red Hat's public day can differ slightly from the date on NVD.
-Every bug is listed in <code>rhel_cves.csv</code>.</p></div>
+<p class="small muted">Source: Red Hat CSAF VEX data. Per-CVE data: <code>rhel_cves.csv</code> (Download data).</p></div>
 </main></body></html>"""
 
 
@@ -1429,12 +1443,14 @@ BENCH_MIN = 20          # minimum comparable CVEs needed to show a benchmark
 
 
 def _bench(con, majors, sev, year, now, horizon, cache):
-    """Comparable CVEs: same severity, public in the same year, at least `horizon` days old."""
+    """Comparable CVEs: same CVSS level, public in the same year, at least `horizon` days old."""
     key = (sev, year)
     if key not in cache:
         cut = iso(now - dt.timedelta(days=horizon))
-        w = "c.published IS NOT NULL AND c.severity = ? AND c.published >= ? AND c.published < ? AND c.published <= ?"
-        p = [sev, f"{year}-01-01", f"{int(year) + 1}-01-01", cut]
+        lo, hi = CVSS_BOUNDS[sev]
+        w = ("c.published IS NOT NULL AND c.cvss > 0 AND c.cvss >= ? AND c.cvss < ? "
+             "AND c.published >= ? AND c.published < ? AND c.published <= ?")
+        p = [lo, hi, f"{year}-01-01", f"{int(year) + 1}-01-01", cut]
         cves, st, _ = collect_rhel(con, w, p, majors)
         per = {}
         for (cve, mj), s in st.items():
@@ -1462,7 +1478,8 @@ def build_rhel_detail(con, majors: list[int], cve_list: list[str], not_found: li
             continue
         c = cves[cve]
         age = (now - c["pub"]).days
-        sheet = {"cve": cve, "title": c["title"] or "", "sev": c["sev"] or "?", "cvss": meta[cve][1],
+        sheet = {"cve": cve, "title": c["title"] or "", "sev": c["lvl"] or "No CVSS score", "rh": c["sev"] or "",
+                 "cvss": meta[cve][1],
                  "cwe": meta[cve][3], "pub": c["pub"].date().isoformat(), "age": age, "versions": {},
                  "other": {}}
         # every RHEL update for this CVE, grouped per version label + advisory
@@ -1506,7 +1523,8 @@ def build_rhel_detail(con, majors: list[int], cve_list: list[str], not_found: li
                  "full_adv": s["last_adv"], "full_date": (s["last_date"] or "")[:10],
                  "waiting": sorted(s["deferred"]), "wontfix": s["wontfix"], "updates": ups}
             # benchmark against comparable CVEs
-            per = _bench(con, majors, c["sev"], c["pub"].year, now, horizon, cache).get(mj, {})
+            per = (_bench(con, majors, c["lvl"], c["pub"].year, now, horizon, cache).get(mj, {})
+                   if c["lvl"] else {})
             pool = [d for k, d in per.items() if k != cve]
             if len(pool) >= BENCH_MIN:
                 v["bench_n"] = len(pool)
@@ -1624,11 +1642,13 @@ def render_rhel_detail_html(r: dict) -> str:
         v = sh["versions"][mj]
         if v["status"] in ("not_affected", "wont_fix"):
             return ""
+        if sh["cvss"] is None:
+            return "<p class='small muted'>This CVE has no CVSS score, so it cannot be compared by CVSS level.</p>"
         if "bench_n" not in v:
             return ("<p class=small muted>Not enough comparable CVEs in the local database to compare against. "
                     "Run <code>python3 rh_fix_latency.py sync --full</code> once to enable this.</p>")
         typ = f"{v['bench_median']} days" if v["bench_median"] is not None else f"more than {r['horizon']} days"
-        grp = f"{sh['sev']} CVEs from {sh['pub'][:4]}"
+        grp = f"{sh['sev']} CVEs (CVSS {CVSS_RANGE_TXT.get(sh['sev'], '')}) from {sh['pub'][:4]}"
         if "faster_than" in v:
             ft = v["faster_than"]
             verdict = ("faster than most" if ft >= 60 else "slower than most" if ft <= 40 else "about average")
@@ -1698,9 +1718,10 @@ def render_rhel_detail_html(r: dict) -> str:
         return f"<p class='small muted'>{t}.</p>"
 
     def sheet_html(sh):
-        cv = f" · CVSS {sh['cvss']}" if sh["cvss"] else ""
+        cv = f"CVSS {sh['cvss']} · {sh['sev']}" if sh["cvss"] else "No CVSS score"
+        rh = f" · Red Hat rating: {html.escape(sh['rh'])}" if sh["rh"] else ""
         return f"""<section class=sheet>
-<div class=eyebrow>{html.escape(sh['sev'])}{cv} · public since {sh['pub']} ({sh['age']} days ago)</div>
+<div class=eyebrow>{cv}{rh} · public since {sh['pub']} ({sh['age']} days ago)</div>
 <h2><a href='https://access.redhat.com/security/cve/{sh['cve']}'>{sh['cve']}</a></h2>
 <p class=title>{html.escape(sh['title'])}</p>
 <p class=lead>{headline(sh)}</p>
@@ -1716,7 +1737,8 @@ def render_rhel_detail_html(r: dict) -> str:
         head = "".join(f"<th><a href='#{sh['cve']}'>{sh['cve']}</a></th>" for sh in sheets)
         def row(lbl, fn):
             return f"<tr><td>{lbl}</td>" + "".join(f"<td>{fn(sh)}</td>" for sh in sheets) + "</tr>"
-        rows = [row("Severity", lambda sh: sh["sev"]), row("Public since", lambda sh: sh["pub"])]
+        rows = [row("CVSS", lambda sh: f"{sh['cvss']} ({sh['sev']})" if sh["cvss"] else "no score"),
+                row("Public since", lambda sh: sh["pub"])]
         for mj in majors:
             rows.append(row(f"RHEL {mj}: status", lambda sh, mj=mj: nice[sh["versions"][mj]["status"]]))
             rows.append(row(f"RHEL {mj}: days to first fix",
@@ -1751,7 +1773,8 @@ def render_rhel_detail_html(r: dict) -> str:
 <dt>Fully fixed</dt><dd>The last update needed on the latest release, once no affected package is still waiting.
 Sometimes a second update follows, for example because several versions of a package each need one.</dd>
 <dt>Older minor versions</dt><dd>EUS, E4S, AUS and TUS let you stay on an older minor release (like 9.4). They usually get the fix later; see the rings on the timeline.</dd>
-<dt>Comparison</dt><dd>Compared with other CVEs of the same severity made public in the same year, that have been public for at least
+<dt>CVSS level</dt><dd>From Red Hat's CVSS v3.1 base score: Critical 9.0–10.0, High 7.0–8.9, Medium 4.0–6.9, Low 0.1–3.9.</dd>
+<dt>Comparison</dt><dd>Compared with other CVEs of the same CVSS level made public in the same year, that have been public for at least
 {r['horizon']} days. CVEs that never got a fix count as slower.</dd>
 </dl><p class="small muted">Source: Red Hat's public CSAF VEX data. Details per update are in <code>rhel_updates.csv</code>,
 per CVE in <code>rhel_cves.csv</code>.</p></div>
@@ -1828,7 +1851,7 @@ dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 16px;font-size:13.
 .kv{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}.ks{font-size:12.5px;color:var(--muted)}
 .note{font-size:13px;color:var(--muted);max-width:860px}
 .sev{font-size:12px;font-weight:600}.sev.critical{color:var(--crit)}.sev.important{color:var(--imp)}
-.sev.moderate{color:var(--mod)}.sev.low{color:var(--low)}
+.sev.moderate,.sev.medium{color:var(--mod)}.sev.low{color:var(--low)}.sev.high{color:var(--imp)}
 .foot{max-width:1040px;margin:0 auto;padding:16px 24px 32px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line)}
 @media print{.actions{display:none}.mast{background:none;color:var(--ink);border-bottom:2px solid var(--ink)}}
 """
@@ -2034,8 +2057,10 @@ def main(argv=None):
                 if cve_list is not None:
                     log(f"Statistics layout for {len(cve_list)} CVEs ({len(not_found)} not in Red Hat data)")
                 for mj, m in s["majors"].items():
-                    log(f"RHEL {mj}: serious typical wait {m['serious']['median']} d, "
-                        f"{m['serious']['within'][30]}% in 30 d (n={m['serious']['cohort_n']})")
+                    log(f"RHEL {mj}: typical wait " + ", ".join(
+                        f"{lvl} " + (f"{m['levels'][lvl]['median']} d" if m['levels'][lvl]['median'] is not None
+                                     else (f">{s.get('horizon', a.horizon)} d" if m['levels'][lvl]['affected'] else "n/a"))
+                        for lvl in CVSS_LEVELS))
             deliver(files, "rhel_report.html", base, meta_get(con, "last_sync"), a.out, a.open)
         elif a.cmd == "report":
             s, files = build_report(con, a.since, a.until, a.family)

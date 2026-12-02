@@ -152,8 +152,8 @@ For each CVE, per RHEL version:
 - a **timeline** of every update from the public date (filled dots = latest RHEL release,
   rings = older minor releases with EUS / E4S / AUS / TUS support)
 - a table of **all RHEL updates**: version, advisory, date, days after public, packages
-- a **comparison** with other CVEs of the same severity from the same year, e.g. *"faster than 48% of
-  512 comparable Important CVEs; typical wait 31 days"*, or for an unfixed CVE *"by day 231, 92% of
+- a **comparison** with other CVEs of the same CVSS level from the same year, e.g. *"faster than 54% of
+  646 comparable High CVEs (CVSS 7.0–8.9); typical wait 34 days"*, or for an unfixed CVE *"by day 231, 92% of
   comparable CVEs already had a fix"*
 - packages still waiting, and a one-line summary of other Red Hat products
 
@@ -167,10 +167,10 @@ python3 rh_fix_latency.py rhel-report --since 2026-01-01 --until 2027-01-01
 ```
 
 - typical wait (median) and % fixed within 1 week / 1 month / 3 months / 6 months, RHEL 8 vs RHEL 9,
-  for Critical + Important and for Moderate + Low
+  per CVSS level: Critical, High, Medium and Low
 - key findings in plain language
 - current status counts (fixed, partly fixed, no fix yet, will not fix)
-- the longest-open Critical/Important CVEs
+- the longest-open Critical and High CVEs
 - how much later extended-support minor releases (EUS, E4S, AUS, TUS) get fixes
 - for a CVE list: a per-CVE results table, plus any IDs Red Hat has no record of
 
@@ -189,7 +189,7 @@ python3 rh_fix_latency.py report --since 2026-01-01 --until 2027-01-01
 python3 rh_fix_latency.py report --since 2025-01-01 --family "Enterprise Linux"
 ```
 
-Statistics for every product family: median / p75 / p90 days to first fix, distribution, by severity,
+Statistics for every product family: median / p75 / p90 days to first fix, distribution, by CVSS level,
 by year, per product family, slowest fixes and oldest open CVEs.
 
 ### Opening vs saving
@@ -204,7 +204,7 @@ Data files (via *Download data* or `--out`):
 
 | File | Report | Contents |
 |---|---|---|
-| `rhel_cves.csv` | rhel-report | one row per CVE × RHEL version: status, first fix advisory/date/days, fully-fixed advisory/date/days, packages still waiting, title |
+| `rhel_cves.csv` | rhel-report | one row per CVE × RHEL version: CVSS score, CVSS level, Red Hat rating, status, first fix advisory/date/days, fully-fixed advisory/date/days, packages still waiting, title |
 | `rhel_updates.csv` | fact sheet | one row per RHEL update: version, advisory, date, days after public, packages |
 | `rhel_detail.json` | fact sheet | everything shown on the fact sheet, machine-readable |
 | `rhel_summary.json` | statistics | all statistics shown on the page |
@@ -291,11 +291,22 @@ For each CVE, from its Red Hat VEX file:
    - **Fully fixed** = the last update on the latest release, shown only once no package is still waiting.
    - **Status**: *fixed*, *partly fixed* (some packages still `known_affected` with no fix available),
      *no fix yet*, *will not fix* (`no_fix_planned`), or *not affected*.
-6. **Severity**: Red Hat's rating (`document.aggregate_severity`). "Serious" = Critical + Important.
-7. **Typical wait** = median days to first fix. CVEs without a fix count as slower than any fixed one, so
-   unfixed CVEs never make the result look better.
+6. **CVSS level**: from Red Hat's CVSS v3.1 base score in the VEX file (`scores[].cvss_v3.baseScore`),
+   using the standard CVSS ranges: **Critical** 9.0–10.0, **High** 7.0–8.9, **Medium** 4.0–6.9,
+   **Low** 0.1–3.9. CVEs without a CVSS score are counted separately. Red Hat's own rating
+   (Critical / Important / Moderate / Low) does not map 1:1 to CVSS, so it is not used for grouping;
+   it is kept in the `red_hat_rating` column of `rhel_cves.csv`.
+7. **Typical wait** = median days to first fix, per RHEL version and CVSS level:
+   1. take the CVEs of that level that affect that RHEL version and have been public for at least
+      `--horizon` days (180 for a period; for a CVE list every CVE is used);
+   2. for each, days to first fix = first update on the latest RHEL release − public date
+      (an extended-support update is used if the latest release has none); no fix = infinitely slow;
+   3. sort the list and take the middle value: half of the CVEs were fixed faster, half slower.
+   If the middle value is a CVE without a fix, or more than the horizon, the report says
+   "more than 180 days". Unfixed CVEs therefore never make the result look better. The fix-rate section
+   also shows "median of fixed CVEs only" for comparison.
 8. **% fixed within N days** only counts CVEs that have been public long enough (see `--horizon`).
-9. **Comparison** (fact sheet) = other CVEs with the same severity, public in the same year and at least
+9. **Comparison** (fact sheet) = other CVEs with the same CVSS level, public in the same year and at least
    180 days ago, on the same RHEL version.
 
 Caveats:
